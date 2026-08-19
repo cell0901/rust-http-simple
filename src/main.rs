@@ -12,15 +12,13 @@ use actix_web::{Error, HttpMessage, get};
 use actix_web::middleware::{Next, from_fn};
 use actix_web::{App, HttpResponse, HttpServer, Responder, post, web::{ self, Json}};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
-use crate::balance::{Balance, DepositSchema, GetBalanceParam, OnrampSchema};
+use crate::balance::{Balance, DepositSchema, GetBalanceParam, GetBalanceResponse, OnrampSchema};
 use crate::user::{JwtPayload, SigninResponse, Signupresponse, User, UserSignup};
 
 // POST /signup
 // POST /signin
 // POST /balance/onramp {username,amount} // via bank (dummy) (USDC)
 // POST /balance/deposit {username, asset:"SOL", qty} // via something wallets using address
-
-// GET /balance/USD 
 // GET /balance?asset=sol
 
 #[derive(Debug)]
@@ -40,8 +38,6 @@ struct UserBalances{
 async fn auth_middleware(req:ServiceRequest, next: Next<impl MessageBody>) -> Result<ServiceResponse<impl MessageBody>, Error>{
 
         if let Some(jwt_token) = req.headers().get(header::AUTHORIZATION) && let Ok(token) = jwt_token.to_str() {
-            println!("User-Agent: {}", token);
-            dotenvy::dotenv().expect("no .env exist");
 
             let secret = env::var("jwtsecret").expect("jwtsecret must be set");
             let decoded = decode::<JwtPayload>(token, &DecodingKey::from_secret(secret.as_bytes()), &Validation::new(jsonwebtoken::Algorithm::HS256));
@@ -68,7 +64,7 @@ async fn signup(body: Json<UserSignup>, data: web::Data<Users>) -> impl Responde
        return HttpResponse::BadRequest().body("username already exist")
     }
     user.insert(body.username.clone(), User{username: body.username.clone(), password: body.password.clone()});
-    println!("after signup users {:?}", *user);
+    println!("users {:?}", *user);
     drop(user); // so other threads can modify this
     
     let response = Signupresponse {
@@ -84,7 +80,6 @@ async fn signin(body: Json<UserSignup>, data: web::Data<Users>) -> impl Responde
     match user {
         Some(val)=>{
             if body.username == val.username && body.password == val.password {
-                dotenvy::dotenv().expect("no .env exist");
 
                 let payload = JwtPayload {
                     username: body.username.clone(),
@@ -108,49 +103,61 @@ async fn signin(body: Json<UserSignup>, data: web::Data<Users>) -> impl Responde
 
 #[post("/balance/onramp")]
 // Json under the hood converts the incmoing json to rust struct
-async fn onramp(body: Json<OnrampSchema>, data: web::Data<UserBalances>) -> impl Responder{
+async fn onramp(username:web::ReqData<String>, body: Json<OnrampSchema>, data: web::Data<UserBalances>) -> impl Responder{
     // TODO: add auth middleware
    let mut balances = data.user_balances.lock().unwrap();
 
-    if let Some(val) = balances.get_mut(&(body.username.clone(), "USDC".to_string())) { // get mutes gets mutable ref to value referencing
+    if let Some(val) = balances.get_mut(&(username.clone().into_inner(), "USDC".to_string())) { // get mutes gets mutable ref to value referencing
         // to this key
         val.available += body.amount;
+        println!("after onramp {:?}", *balances);
         return HttpResponse::Ok().body("Onramp successfull");
     }
     // means this is the fisrst time onramp of this user
-    balances.insert((body.username.clone(), "USDC".to_string()), Balance { available: body.amount, locked: 0 });
-    println!("after onramp {:?}", balances);
+    balances.insert((username.into_inner(), "USDC".to_string()), Balance { available: body.amount, _locked: 0 });
+    println!("after onramp {:?}", *balances);
     drop(balances);
     HttpResponse::Ok().body("Onramp successfull")
 }
 
 #[post("/balance/deposit")] 
-async fn deposit(body: Json<DepositSchema>, data: web::Data<UserBalances>) -> impl Responder{
+async fn deposit(username: web::ReqData<String>, body: Json<DepositSchema>, data: web::Data<UserBalances>) -> impl Responder{
     // impl logic of user sending asset to that address and increase the balance here after
    let mut balances = data.user_balances.lock().unwrap();
 
-    if let Some(val) = balances.get_mut(&(body.username.clone(), body.asset.clone())) {
+    if let Some(val) = balances.get_mut(&(username.clone().into_inner(), body.asset.clone())) {
         val.available += body.quantity;
+        println!("after deposit {:?}", *balances);
         return HttpResponse::Ok().body("Deposit successfull");
     }
-    balances.insert((body.username.clone(), body.asset.clone()), Balance { available: body.quantity, locked: 0 });
+    balances.insert((username.into_inner(), body.asset.clone()), Balance { available: body.quantity, _locked: 0 });
+    println!("after deposit {:?}", *balances);
     drop(balances);
     HttpResponse::Ok().body("Deposit successfull")
 }
 
 #[get("/balance")]
 async fn get_balance(username:web::ReqData<String>, param: web::Query<GetBalanceParam>, data: web::Data<UserBalances>) -> impl Responder{
-   // let balances = data.user_balances.lock().unwrap();
-    println!("query {}", param.asset);
-    println!("username {}", username.into_inner()); // into_inner consumer ReqData and give actual
-    // data
-     
-        HttpResponse::Ok().body("get")
-
+   let balances = data.user_balances.lock().unwrap();
+    let res:GetBalanceResponse;
+    // .clone() cause Query actually owns the string. and String dont have Copy trait
+    if let Some(val) = balances.get(&(username.into_inner(), param.asset.clone())) {
+        res = GetBalanceResponse {
+            balance: val.available
+        };
+        return  HttpResponse::Ok().json(res)
+    }
+        res = GetBalanceResponse {
+            balance: 0
+        };
+      HttpResponse::Ok().json(res)
 }
 
 #[actix_web::main] // this executre the main function in actix web runtime or tokio runtime
 async fn main() -> std::io::Result<()> {
+    // Load the .env file ONCE for the entire application
+    dotenvy::dotenv().expect("no .env exist");
+
     let temp  = web::Data::new(Users {
         users: Mutex::new(HashMap::new()), // we dont need to do Arc since web::Data already does
         // internally
@@ -161,21 +168,25 @@ async fn main() -> std::io::Result<()> {
         // internally
     });
 
-    HttpServer::new(move|| {
-        App::new()
-            .app_data(temp.clone())
-            .app_data(balances.clone())
-            .service(
-                web::scope("")
-                .wrap(from_fn(auth_middleware)) // wrap register a scope wise middleware
-                .service(onramp)
-                .service(deposit)
-                .service(get_balance)
-            )
-            .service(signin)
-            .service(signup) // app::service for macros routed endpoint #[get("/")]
-    })
+    let server = HttpServer::new(move|| {
+    App::new()
+        .app_data(temp.clone())
+        .app_data(balances.clone())
+        // 1. Register public routes FIRST
+        .service(signin)
+        .service(signup) 
+        // 2. Register the protected scope LAST
+        .service(
+            web::scope("")
+            .wrap(from_fn(auth_middleware))
+            .service(onramp)
+            .service(deposit)
+            .service(get_balance)
+        )
+})
     .bind(("127.0.0.1", 8080))?
-    .run()
-    .await // spawns worker thread same as no. of cores in ur machine
+    .run();
+    println!("listening on localhost:8080");
+    server.await //spawns worker thread same as no. of cores in ur machine
+    
 }

@@ -9,4 +9,5 @@ jsonwebtoken = "9.3"
 
 serde = {version = "1.0.229", features = ["derive"]}
 dotenvy = "0.15" #.env
+futures = "0.3.34"
 

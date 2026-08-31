@@ -26,3 +26,8 @@ pub struct GetBalanceParam {
 pub struct GetBalanceResponse {
    pub balance: u64 
 }
+
+pub enum BalanceResponse {
+    Success,
+    Fail
+}
